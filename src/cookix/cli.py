@@ -142,6 +142,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         ))
         return 0
 
+    if args.frames_unbound:
+        from .eval.unbound import run_unbound_bench, to_markdown_unbound
+        print(to_markdown_unbound(run_unbound_bench()))
+        return 0
     if args.frames_family:
         from .eval.framebench import run_family_bench, to_markdown_family
         print(to_markdown_family(run_family_bench()))
@@ -258,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="run the learned-sheaf residual ablation instead of retrieval")
     ev.add_argument("--perf", action="store_true",
                     help="time the query engine per ablation mode instead of scoring")
+    ev.add_argument("--frames-unbound", action="store_true",
+                    help="unbound queries (no object named): graph against an "
+                         "exhaustive scan, with the index break-even")
     ev.add_argument("--frames-family", action="store_true",
                     help="six query types: one declarative spec each against a "
                          "bespoke scanner written for each")

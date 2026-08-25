@@ -33,13 +33,35 @@ class NodePattern:
     interaction: str | None = None
     involves: tuple[str, ...] = ()
 
-    def matches(self, meta: dict[str, Any], roles: dict[str, str]) -> bool:
+    def matches(
+        self,
+        meta: dict[str, Any],
+        roles: dict[str, str],
+        bindings: dict[str, str] | None = None,
+    ) -> bool:
+        """Does ``meta`` match? ``$name`` entries resolve against ``bindings``.
+
+        A ``$`` entry is what makes a query *unbound*: "inside anything that
+        something else is touching" never names the container, so the constraint
+        has to refer to whatever the target matched. That is a join, and it is
+        the one place a traversal has a structural advantage -- the binding is
+        already the node it is standing on, whereas a scanner has to enumerate
+        every candidate pair itself.
+        """
         if meta.get("kind") != self.kind:
             return False
         if self.interaction is not None and meta.get("interaction") != self.interaction:
             return False
         tracks = set(meta.get("tracks") or [])
-        return all(roles.get(r, r) in tracks for r in self.involves)
+        for r in self.involves:
+            if r.startswith("$"):
+                bound = (bindings or {}).get(r)
+                # An unresolved variable matches nothing; it never matches all.
+                if bound is None or bound not in tracks:
+                    return False
+            elif roles.get(r, r) not in tracks:
+                return False
+        return True
 
 
 # --- constraint vocabulary, shared across every query type -------------------
@@ -134,6 +156,16 @@ def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return out
 
 
+def _bindings(meta: dict[str, Any]) -> dict[str, str]:
+    """Variables a candidate interaction binds for its constraints to use."""
+    out: dict[str, str] = {}
+    for var, key in (("$inner", "inner"), ("$outer", "outer")):
+        val = meta.get(key)
+        if val:
+            out[var] = val
+    return out
+
+
 def _region(c: Constraint, ctx: PathContext, roles: dict[str, str]) -> list[tuple[int, int]]:
     """*Where* within the candidate the constraint holds, not merely whether.
 
@@ -148,6 +180,7 @@ def _region(c: Constraint, ctx: PathContext, roles: dict[str, str]) -> list[tupl
     if own is None:
         return []
     whole = [own]
+    bound = _bindings(ctx.meta)
 
     if isinstance(c, MinDuration):
         return whole if own[1] - own[0] >= c.frames else []
@@ -176,7 +209,7 @@ def _region(c: Constraint, ctx: PathContext, roles: dict[str, str]) -> list[tupl
         spans = [
             iv
             for m in ctx.linked("overlaps")
-            if c.pattern.matches(m, roles) and (iv := _interval(m)) is not None
+            if c.pattern.matches(m, roles, bound) and (iv := _interval(m)) is not None
         ]
         return _intersect(whole, _merge(spans))
 
@@ -184,7 +217,7 @@ def _region(c: Constraint, ctx: PathContext, roles: dict[str, str]) -> list[tupl
         spans = [
             iv
             for m in ctx.linked("overlaps")
-            if c.pattern.matches(m, roles)
+            if c.pattern.matches(m, roles, bound)
             and (iv := _interval(m)) is not None
             and iv[0] < own[0]
         ]
@@ -195,7 +228,7 @@ def _region(c: Constraint, ctx: PathContext, roles: dict[str, str]) -> list[tupl
         # matches. Distinct by participant set, so one pair counts once.
         by_pair: dict[tuple[str, ...], list[tuple[int, int]]] = {}
         for m in ctx.linked("overlaps"):
-            if not c.pattern.matches(m, roles):
+            if not c.pattern.matches(m, roles, bound):
                 continue
             iv = _interval(m)
             if iv is None:
@@ -339,9 +372,111 @@ SPECS: dict[str, QuerySpec] = {
 }
 
 
+#: Unbound variants: the query never names the container or the toucher, so a
+#: scanner must enumerate object pairs while the traversal follows edges.
+UNBOUND_SPECS: dict[str, QuerySpec] = {
+    "unbound_conjunction": QuerySpec(
+        name="unbound_conjunction",
+        description="actor inside anything, while something else touches that thing",
+        anchor="actor",
+        target=NodePattern(interaction="contain", involves=("actor",)),
+        constraints=(Concurrent(NodePattern(interaction="contact", involves=("$outer",))),),
+    ),
+    "unbound_ordering": QuerySpec(
+        name="unbound_ordering",
+        description="actor inside anything that something had already touched",
+        anchor="actor",
+        target=NodePattern(interaction="contain", involves=("actor",)),
+        constraints=(StartsBefore(NodePattern(interaction="contact", involves=("$outer",))),),
+    ),
+    "unbound_counting": QuerySpec(
+        name="unbound_counting",
+        description="actor inside anything, while two things touch that thing",
+        anchor="actor",
+        target=NodePattern(interaction="contain", involves=("actor",)),
+        constraints=(
+            CountAtLeast(2, NodePattern(interaction="contact", involves=("$outer",))),
+        ),
+    ),
+}
+
+
 def roles_for(scene) -> dict[str, str]:
     """Map role names to track ids for a family scene."""
     return {
         role: getattr(scene, role)
         for role in ("actor", "container", "marker", "marker2", "ghost", "room")
     }
+
+
+def select_for_spec(db, spec: QuerySpec, roles: dict[str, str], budget: int, *, anchor=None):
+    """Run a spec and spend the budget across *distinct* satisfying moments.
+
+    The generic selector fills breadth-first per node, which is right when nodes
+    are distinct evidence and wrong here: the actor can be inside the container
+    and the room and a passing distractor at once, so one moment produces several
+    candidate interactions whose satisfying regions overlap. Measured, that put
+    twenty-five regions on sixteen genuinely distinct windows and spent budget
+    answering the same instant repeatedly.
+
+    A scanner gets this for free -- contiguous frame runs merge by construction --
+    so not merging here was a self-inflicted handicap rather than a real
+    disadvantage of traversal. Merge overlapping regions first, then spend one
+    frame on each before a second on any.
+
+    Returns ``(frames, provenance)`` where provenance maps each frame to the
+    object id and path that justified it.
+    """
+    from .select import DEFAULT_MAX_HOPS, PathContext
+
+    where, _, _ = compile_spec(spec, roles)
+    anchors = [anchor] if isinstance(anchor, str) else list(anchor or [])
+    if not anchors:
+        raise ValueError("select_for_spec needs an anchor")
+
+    # region -> (cost, object id, path), keeping the cheapest justification.
+    found: list[tuple[tuple[int, int], float, str, tuple]] = []
+    for a in anchors:
+        for res in db.query(
+            anchor=a,
+            relation_chain=list(spec.relation_chain) or None,
+            k=4096,
+            mode="graph",
+            max_hops=spec.max_hops or DEFAULT_MAX_HOPS,
+        ):
+            obj = db.get(res.object_id)
+            if obj is None or not where(obj.meta):
+                continue
+            ctx = PathContext(res.object_id, obj.meta, tuple(res.path), db)
+            for region in satisfying_region(spec, ctx, roles):
+                found.append((region, res.score, res.object_id, tuple(res.path)))
+
+    if not found:
+        return (), {}
+
+    # Merge overlapping regions, carrying the cheapest justification for each.
+    found.sort(key=lambda r: (r[0][0], r[0][1]))
+    merged: list[tuple[list[int], float, str, tuple]] = []
+    for (a, b), cost, oid, path in found:
+        if merged and a <= merged[-1][0][1]:
+            slot = merged[-1]
+            slot[0][1] = max(slot[0][1], b)
+            if cost < slot[1]:
+                merged[-1] = (slot[0], cost, oid, path)
+        else:
+            merged.append(([a, b], cost, oid, path))
+
+    # Cheapest justification first, then breadth-first across distinct moments.
+    merged.sort(key=lambda m: (m[1], m[0][0]))
+    picked: list[int] = []
+    provenance: dict[int, tuple[str, tuple]] = {}
+    for depth in range(3):
+        for (a, b), _cost, oid, path in merged:
+            f = ((a + b) // 2, a, b - 1)[depth]
+            if not a <= f < b or f in provenance:
+                continue
+            picked.append(f)
+            provenance[f] = (oid, path)
+            if len(picked) >= budget:
+                return tuple(sorted(picked)), provenance
+    return tuple(sorted(picked)), provenance

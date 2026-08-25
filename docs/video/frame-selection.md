@@ -251,3 +251,97 @@ where the query was false.
 
 The honest position is unchanged in kind: a working prototype with a real
 measured result, no evidence that is not self-generated, and no economic claim.
+
+---
+
+# Round 3: unbound queries, and the prior art
+
+## Prior art — the important finding
+
+Searched, having previously only flagged it as unchecked. The result reframes
+everything above.
+
+**The data model is not new.** Typed relations over intervals — `precedes`,
+`during`, `overlaps` — are a subset of Allen's interval algebra (1983). The
+"interactions are intervals, not instants" decision that round 1 arrived at
+experimentally is the standard result of that literature.
+
+**The video application is not new either, and is closer than expected.**
+Spatio-temporal scene graphs with a query language over compositional video
+events is an established line: BilVideo, STRG-QL, and most directly
+**EQUI-VOCAL** (VLDB 2023) and its successor VOCAL-UDF, which model compositional
+video events as spatio-temporal scene graphs with a declarative query language.
+EQUI-VOCAL additionally *synthesises* queries from user examples, which this does
+not. On the data model and query side, EQUI-VOCAL is prior art for essentially
+all of it — including round 2's "generality" claim, since a declarative query
+language over scene graphs is exactly what it provides.
+
+**Frame selection for video-LLMs is a crowded, current field.** QCA, Q-Frame
+(ICCV 2025), K-frames, and query-conditioned evidential keyframe sampling all
+select frames under a budget conditioned on a query. Every one of them is
+*semantic*: embedding relevance, mutual information, learned scoring.
+
+**What is left.** The intersection — using a *structural* query over exact
+geometric relations to choose a minimal frame budget for a downstream model,
+returning the traversal path as the justification, with no embeddings and no
+learned component — did not turn up. That is the only surviving claim, and it
+should be described honestly as **a bridge between two mature fields rather than
+a new mechanism**. Both halves are well trodden. The differentiators are narrow
+but real: against the frame-selection literature, no learned component and an
+auditable path; against the video-database literature, frame budgeting for a
+downstream model rather than event retrieval for a human.
+
+## Unbound queries — no accuracy advantage, a real cost advantage
+
+Every earlier comparison named the objects on both sides, which flattered the
+scanner. An unbound query names nothing: *the actor went inside something that
+something else was touching.* That is a join, and it needed one new capability —
+variable binding, where a constraint refers to whatever the target matched
+(`$outer`). A traversal already stands on the binding; a scanner must enumerate
+pairs at O(frames × tracks²).
+
+| query | graph rec/prec | scan rec/prec | build ms | graph ms | scan ms | break-even |
+|---|---|---|---|---|---|---|
+| unbound_conjunction | 0.53 / 1.00 | 0.66 / 1.00 | 899 | 2.3 | 58 | 16 queries |
+| unbound_ordering | 0.59 / 1.00 | 0.66 / 1.00 | 941 | 2.1 | 56 | 17 queries |
+| unbound_counting | 0.45 / 1.00 | 0.66 / 1.00 | 901 | 2.3 | 56 | 17 queries |
+
+**A flaw in this experiment, stated plainly: ground truth *is* the exhaustive
+scan's output, so the scan cannot be beaten on accuracy by construction.** The
+accuracy columns are a correctness check — does the graph reproduce what an
+exhaustive scan finds — not a competition. Read that way: the graph recovers
+68–89% of the scan's windows at the same budget, with perfect precision, and
+covers 16/16 windows when budget is not the limit.
+
+**The cost result is the real one.** Per query the graph is ~24× faster
+(2.3ms vs 56ms), and the index costs about 900ms — the same order as one
+exhaustive scan. So a single question is cheaper to answer by scanning, and the
+index repays itself after roughly **16–17 queries** against the same video.
+
+That is a genuine, quantified claim. It is also the ordinary argument for having
+an index at all, which makes it good engineering rather than an invention.
+
+**Two self-inflicted handicaps were found and fixed** before those numbers:
+regions from different candidates overlapped (the actor is inside the container
+*and* the room *and* a passing distractor at once), putting 25 regions on 16
+distinct windows and spending budget answering the same instant repeatedly; and
+selection filled breadth-first per node rather than per distinct moment. A
+scanner gets both for free from contiguous runs. After fixing, recall moved
+0.43→0.53 and 0.47→0.59; `unbound_counting` moved *down*, 0.51→0.45. Fixing
+stopped there deliberately rather than continuing until the graph won.
+
+## Where this leaves the invention question
+
+| blocker | status |
+|---|---|
+| 1 — fragmentation | largely cleared; graceful to ~5%, real-tracker rate still unmeasured |
+| 2 — thin margin | **not cleared.** No accuracy advantage bound or unbound. Cost advantage after ~16 queries |
+| 3 — self-generated evidence only | untouched |
+| 4 — no economic claim | untouched; no model has ever been run |
+| 5 — prior art | **checked, and it is crowded.** Data model and query language are prior art; the bridge is what is left |
+
+The honest summary: this is a working, tested, well-measured **index** for
+structural video queries that pays for itself after about sixteen questions per
+video, sitting in the gap between two mature literatures. It is not a new
+mechanism, and no accuracy advantage over hand-written code has been
+demonstrated at any point.

@@ -252,3 +252,102 @@ class TestHeuristics:
         lines = bespoke_lines()
         assert set(lines) == set(QUERY_TYPES)
         assert all(v > 0 for v in lines.values())
+
+
+class TestUnboundQueries:
+    """Unbound queries name no objects, so a constraint must join on a binding."""
+
+    @pytest.fixture(scope="class")
+    def built(self):
+        from cookix.video.family import make_family_scene
+
+        scene = make_family_scene(seed=0)
+        g = build_graph(scene.video)
+        db = connect()
+        db.insert_many(g.objects)
+        return scene, g, db, roles_for(scene)
+
+    def test_unresolved_variable_matches_nothing(self):
+        # A "$" entry with no binding must fail closed. Failing open would make
+        # every unbound query degenerate into "any interaction".
+        from cookix.video.queries import NodePattern
+
+        pattern = NodePattern(interaction="contact", involves=("$outer",))
+        meta = {"kind": "interaction", "interaction": "contact", "tracks": ["a", "b"]}
+        assert not pattern.matches(meta, {}, None)
+        assert not pattern.matches(meta, {}, {})
+        assert pattern.matches(meta, {}, {"$outer": "a"})
+
+    def test_binding_comes_from_the_candidate(self, built):
+        from cookix.video.queries import _bindings
+
+        scene, g, db, roles = built
+        cand = next(o for o in g.objects if o.meta.get("interaction") == "contain")
+        assert _bindings(cand.meta)["$outer"] == cand.meta["outer"]
+        assert _bindings({"kind": "event"}) == {}
+
+    def test_unbound_specs_name_no_concrete_object(self):
+        from cookix.video.queries import UNBOUND_SPECS
+
+        for spec in UNBOUND_SPECS.values():
+            for c in spec.constraints:
+                involved = getattr(getattr(c, "pattern", None), "involves", ())
+                assert all(r.startswith("$") for r in involved), spec.name
+            assert spec.target.involves == ("actor",), spec.name
+
+    def test_unbound_queries_return_frames(self, built):
+        from cookix.video.queries import UNBOUND_SPECS, select_for_spec
+
+        scene, _, db, roles = built
+        anchor = f"track:{scene.video.video_id}:{roles['actor']}"
+        for name, spec in UNBOUND_SPECS.items():
+            frames, prov = select_for_spec(db, spec, roles, 8, anchor=anchor)
+            assert frames, name
+            assert len(frames) <= 8, name
+            assert set(prov) == set(frames), name
+
+    def test_executor_merges_overlapping_regions(self, built):
+        # The actor can be inside the container and the room at once, so one
+        # moment yields several candidates. Selecting twice from the same instant
+        # answers the query twice and wastes budget.
+        from cookix.video.queries import UNBOUND_SPECS, select_for_spec
+
+        scene, _, db, roles = built
+        anchor = f"track:{scene.video.video_id}:{roles['actor']}"
+        frames, _ = select_for_spec(db, UNBOUND_SPECS["unbound_conjunction"], roles, 6, anchor=anchor)
+        assert len(set(frames)) == len(frames)
+        # No two selected frames should be adjacent: that would mean two picks
+        # from one merged region before other regions were visited.
+        assert all(b - a > 1 for a, b in zip(sorted(frames), sorted(frames)[1:]))
+
+    def test_executor_requires_an_anchor(self, built):
+        from cookix.video.queries import UNBOUND_SPECS, select_for_spec
+
+        _, _, db, roles = built
+        with pytest.raises(ValueError):
+            select_for_spec(db, UNBOUND_SPECS["unbound_conjunction"], roles, 4)
+
+    def test_scan_oracle_and_graph_agree_on_coverage(self, built):
+        # The graph must not miss whole windows. Ground truth here IS the
+        # exhaustive scan, so the scan cannot be beaten -- this checks the graph
+        # reproduces it, which is a correctness test and not a competition.
+        from cookix.eval.unbound import _scan
+        from cookix.video.queries import UNBOUND_SPECS, satisfying_region
+        from cookix.video.select import PathContext
+
+        scene, g, db, roles = built
+        spec = UNBOUND_SPECS["unbound_conjunction"]
+        truth = _scan(scene, "unbound_conjunction")
+        regions = []
+        for o in g.objects:
+            if spec.target.matches(o.meta, roles):
+                regions += satisfying_region(spec, PathContext(o.id, o.meta, (), db), roles)
+        for a, b in truth:
+            assert any(ra < b and a < rb for ra, rb in regions), (a, b)
+
+    def test_scan_is_deterministic(self):
+        from cookix.eval.unbound import _scan
+        from cookix.video.family import make_family_scene
+
+        scene = make_family_scene(seed=1)
+        assert _scan(scene, "unbound_conjunction") == _scan(scene, "unbound_conjunction")
