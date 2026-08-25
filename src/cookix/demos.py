@@ -90,4 +90,26 @@ def supply_chain_db() -> Database:
     return db
 
 
-DEMOS = {"umbrella": umbrella_db, "pipe": pipe_db, "deps": supply_chain_db}
+def video_db() -> Database:
+    """Frame selection over video metadata: which frames answer the question?
+
+    The scene poses a conjunction -- the actor is inside the container *while*
+    the container touches the marker -- among decoy windows satisfying one half
+    each. Every edge in the graph is certified by box geometry or a clock; no
+    model is consulted and no pixels are read. Ask for a frame budget and the
+    traversal returns the frames plus the path that chose them.
+    """
+    from .video import build_graph, make_scene
+
+    scene = make_scene(seed=0)
+    db = connect("video-demo")
+    db.insert_many(build_graph(scene.video).objects)
+    return db
+
+
+DEMOS = {
+    "umbrella": umbrella_db,
+    "pipe": pipe_db,
+    "deps": supply_chain_db,
+    "video": video_db,
+}

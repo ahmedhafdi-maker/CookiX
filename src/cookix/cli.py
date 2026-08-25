@@ -142,6 +142,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         ))
         return 0
 
+    if args.frames:
+        from .eval.framebench import run_framebench, to_markdown
+        print(to_markdown(run_framebench(seeds=tuple(range(args.frame_seeds)))))
+        return 0
     if args.writes:
         from .eval import run_write_benchmark, to_markdown_writes
 
@@ -246,6 +250,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="run the learned-sheaf residual ablation instead of retrieval")
     ev.add_argument("--perf", action="store_true",
                     help="time the query engine per ablation mode instead of scoring")
+    ev.add_argument("--frames", action="store_true",
+                    help="frame-selection sweep: typed traversal vs sampling vs "
+                         "graph-free heuristics, over frame budgets")
+    ev.add_argument("--frame-seeds", type=int, default=8,
+                    help="scenes to average --frames over (default: 8)")
     ev.add_argument("--writes", action="store_true",
                     help="benchmark write throughput, group-commit vs single-commit, "
                          "at --path (payoff depends on fsync cost, so compare a "
