@@ -14,12 +14,21 @@ from __future__ import annotations
 
 from .ingest import Detection, TrackedVideo, VideoGraph, build_graph
 from .relations import TEMPORAL, VIDEO_RELATIONS, register_video_relations
-from .select import FrameSet, event_kinds, random_frames, select_frames, uniform_frames
+from .select import (
+    FrameSet,
+    PathContext,
+    event_kinds,
+    random_frames,
+    select_frames,
+    track_closure,
+    uniform_frames,
+)
 from .synthetic import SyntheticScene, degrade_tracks, make_scene
 
 __all__ = [
     "Detection",
     "FrameSet",
+    "PathContext",
     "SyntheticScene",
     "TEMPORAL",
     "TrackedVideo",
@@ -32,5 +41,6 @@ __all__ = [
     "random_frames",
     "register_video_relations",
     "select_frames",
+    "track_closure",
     "uniform_frames",
 ]

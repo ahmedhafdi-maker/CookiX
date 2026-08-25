@@ -67,6 +67,10 @@ class VideoGraph:
     interaction_ids: list[str] = field(default_factory=list)
     #: relation -> traversal weight, when frequency weighting is on.
     relation_weights: dict[str, float] = field(default_factory=dict)
+    #: fragment-bridging outcome, when bridging is on.
+    bridge_report: "BridgeReport | None" = None
+    #: original track id -> canonical id after bridging.
+    canonical: dict[str, str] = field(default_factory=dict)
 
     @property
     def n_tracks(self) -> int:
@@ -138,6 +142,123 @@ def _apply_frequency_weights(nodes: dict[str, KnowledgeObject]) -> dict[str, flo
     return weights
 
 
+@dataclass
+class BridgeReport:
+    """Outcome of fragment bridging, including what was deliberately dropped."""
+
+    bridges: list[tuple[str, str]] = field(default_factory=list)
+    #: candidate pairs rejected because more than one match passed the threshold.
+    suppressed: int = 0
+    #: candidate pairs considered at all (within the gap window).
+    considered: int = 0
+
+
+def bridge_fragments(
+    video: TrackedVideo, *, max_gap: int = 5, min_iou: float = 0.3
+) -> BridgeReport:
+    """Re-link track fragments using box overlap across a discontinuity.
+
+    A tracker that reissues an identity mid-track leaves two fragments where
+    there was one object. Downstream that is fatal: anchoring on a fragment
+    reaches only the interactions inside that fragment's span, and a 0.5%
+    per-frame reissue rate was enough to take selection recall to zero.
+
+    Bridging that gap needs no re-identification model. If one fragment's last
+    box and the next fragment's first box are a few frames apart and overlap,
+    that is a rectangle and a clock -- the same class of evidence as every other
+    edge here.
+
+    **Ambiguous matches are dropped, never guessed.** If two fragments both pass
+    the threshold, picking between them *is* re-identification, and the value of
+    the edge is precisely that it is certified. So this is expected to fail
+    during occlusion, when candidates are close together and the match is
+    ambiguous -- which is when the interesting events happen. The suppression
+    count is reported rather than hidden, because a bridge rate that looks high
+    while every hard case was skipped is the sort of number that reads as success.
+    """
+    first: dict[str, tuple[int, Box]] = {}
+    last: dict[str, tuple[int, Box]] = {}
+    for d in video.detections:
+        cur_f = first.get(d.track_id)
+        if cur_f is None or d.frame < cur_f[0]:
+            first[d.track_id] = (d.frame, d.bbox)
+        cur_l = last.get(d.track_id)
+        if cur_l is None or d.frame > cur_l[0]:
+            last[d.track_id] = (d.frame, d.bbox)
+
+    report = BridgeReport()
+    # candidate[a] = list of (iou, b); and the mirror, so uniqueness is mutual.
+    forward: dict[str, list[tuple[float, str]]] = {}
+    backward: dict[str, list[tuple[float, str]]] = {}
+    for a, (ta, box_a) in sorted(last.items()):
+        for b, (tb, box_b) in sorted(first.items()):
+            if a == b or not 0 < tb - ta <= max_gap:
+                continue
+            report.considered += 1
+            iou = _iou(box_a, box_b)
+            if iou < min_iou:
+                continue
+            forward.setdefault(a, []).append((iou, b))
+            backward.setdefault(b, []).append((iou, a))
+
+    for a, cands in sorted(forward.items()):
+        if len(cands) > 1:
+            report.suppressed += 1
+            continue
+        _, b = cands[0]
+        if len(backward.get(b, [])) > 1:
+            report.suppressed += 1
+            continue
+        report.bridges.append((a, b))
+    return report
+
+
+def canonicalize_tracks(
+    video: TrackedVideo, bridges: list[tuple[str, str]]
+) -> tuple[TrackedVideo, dict[str, str]]:
+    """Relabel bridged fragments to a single identity, before anything is derived.
+
+    Emitting ``same_track`` edges and leaving the fragments as separate tracks
+    was measured and is not enough. It closes the gap to perfect
+    re-identification -- but perfect re-identification also collapses (recall
+    0.09 at a 2% reissue rate), because a fragmented track fragments every
+    *interval* derived from it: one containment becomes several short ones,
+    ``min_duration`` discards the short pieces, and the concurrency structure the
+    compositional query walks is gone before any anchor is chosen.
+
+    So the repair has to happen upstream of the state machine. Union-find over
+    the bridges, relabel every detection to its class representative, then derive
+    intervals from whole tracks. The representative is the lexicographically
+    smallest original id, so ``marker`` absorbs ``marker#1`` rather than the
+    reverse and anchors stay predictable.
+    """
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return
+        lo, hi = sorted((ra, rb))
+        parent[hi] = lo
+
+    for a, b in bridges:
+        union(a, b)
+
+    mapping = {tid: find(tid) for tid in {d.track_id for d in video.detections}}
+    relabelled = [
+        Detection(frame=d.frame, track_id=mapping[d.track_id], bbox=d.bbox, label=d.label)
+        for d in video.detections
+    ]
+    return TrackedVideo(video.video_id, video.fps, relabelled, video.n_frames), mapping
+
+
 def build_graph(
     video: TrackedVideo,
     *,
@@ -145,6 +266,9 @@ def build_graph(
     contact_gap: float = 4.0,
     min_duration: int = 2,
     weight_by_frequency: bool = True,
+    bridge: bool = True,
+    max_gap: int = 5,
+    min_bridge_iou: float = 0.3,
 ) -> VideoGraph:
     """Derive tracks, geometric events and typed edges from ``video``.
 
@@ -157,7 +281,19 @@ def build_graph(
         weight_by_frequency: cost edges by relation frequency (see
             :func:`_apply_frequency_weights`). Setting this False leaves every
             edge at weight 1.0, which is the naive-graph ablation.
+        bridge: emit ``same_track`` edges across track discontinuities (see
+            :func:`bridge_fragments`). Setting this False is the ablation that
+            shows what bridging buys under a fragmenting tracker.
+        max_gap: frames a bridge may span.
+        min_bridge_iou: box overlap a bridge requires.
     """
+    graph_bridges: BridgeReport | None = None
+    canonical: dict[str, str] = {}
+    if bridge:
+        graph_bridges = bridge_fragments(video, max_gap=max_gap, min_iou=min_bridge_iou)
+        if graph_bridges.bridges:
+            video, canonical = canonicalize_tracks(video, graph_bridges.bridges)
+
     frames = video.by_frame()
     if not frames:
         return VideoGraph()
@@ -165,12 +301,27 @@ def build_graph(
     # --- track extents -------------------------------------------------------
     extents: dict[str, list[int]] = {}
     labels: dict[str, str] = {}
+    seen_frames: dict[str, set[int]] = {}
     for d in video.detections:
         span = extents.setdefault(d.track_id, [d.frame, d.frame])
         span[0] = min(span[0], d.frame)
         span[1] = max(span[1], d.frame)
+        seen_frames.setdefault(d.track_id, set()).add(d.frame)
         if d.label and d.track_id not in labels:
             labels[d.track_id] = d.label
+
+    # Contiguous runs of detections. ``t_start``/``t_end`` cannot express a gap,
+    # so without this a track that vanishes for fifty frames looks continuously
+    # present and no query can ask about absence.
+    segments: dict[str, list[tuple[int, int]]] = {}
+    for tid, present in seen_frames.items():
+        runs: list[list[int]] = []
+        for f in sorted(present):
+            if runs and f == runs[-1][1] + 1:
+                runs[-1][1] = f
+            else:
+                runs.append([f, f])
+        segments[tid] = [(a, b + 1) for a, b in runs]
 
     def track_oid(tid: str) -> str:
         return f"track:{video.video_id}:{tid}"
@@ -190,6 +341,7 @@ def build_graph(
                 "label": label,
                 "t_start": t0,
                 "t_end": t1,
+                "segments": segments.get(tid, [(t0, t1 + 1)]),
             },
         )
         graph.track_ids.append(oid)
@@ -324,6 +476,9 @@ def build_graph(
         else:
             nodes[oa].add_edge("overlaps", ob, source="clock")
             nodes[ob].add_edge("overlaps", oa, source="clock")
+
+    graph.bridge_report = graph_bridges
+    graph.canonical = canonical
 
     if weight_by_frequency:
         graph.relation_weights = _apply_frequency_weights(nodes)

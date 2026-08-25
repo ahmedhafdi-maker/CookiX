@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from ..database import connect
 from ..video.ingest import _contained_frac, _gap, _iou, build_graph
 from ..video.select import random_frames, select_frames, uniform_frames
-from ..video.synthetic import make_scene
+from ..video.synthetic import degrade_tracks, make_scene
 
 ARMS = ("graph", "graph_naive", "uniform", "random", "contact", "containment")
 DEFAULT_BUDGETS = (2, 4, 6, 8, 12, 16)
@@ -214,4 +214,244 @@ def to_markdown(report: FrameBenchReport) -> str:
         lines.append(
             f"| {b} | " + " | ".join(f"{report.row(a, b).precision:.2f}" for a in ARMS) + " |"
         )
+    return "\n".join(lines)
+
+
+@dataclass
+class FragmentRow:
+    """One fragmentation rate, one arm."""
+
+    rate: float
+    arm: str
+    recall: float
+    precision: float
+    n_tracks: float = 0.0
+    bridges: float = 0.0
+    suppressed: float = 0.0
+    n_seeds: int = 0
+
+
+def run_fragment_sweep(
+    *,
+    seeds: tuple[int, ...] = tuple(range(100, 108)),
+    rates: tuple[float, ...] = (0.0, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1),
+    budget: int = 8,
+) -> list[FragmentRow]:
+    """Does geometric bridging survive a fragmenting tracker?
+
+    Three arms at each rate:
+
+    ``no_bridge``
+        Anchor on the single fragment a user would actually hold. This is the
+        arm that collapsed to zero recall at a 0.5% reissue rate.
+    ``bridge``
+        Same anchor, expanded through ``same_track`` edges emitted from box
+        overlap across the discontinuity.
+    ``all_anchors``
+        Anchor on every fragment of the object, resolved by name, but leave the
+        fragments unmerged. This is an oracle for *anchoring only*, not for
+        identity -- the intervals derived from a fragmented track are still
+        shredded. Calling it "the oracle" would overstate it badly: bridging
+        beats it, because bridging repairs identity before intervals are
+        derived. The real identity ceiling is the zero-fragmentation row.
+
+    Precision is reported alongside recall because recall alone would hide the
+    failure mode that matters: a wrong bridge fuses two objects' histories and
+    invents interactions that never happened.
+    """
+    from ..video.select import track_closure
+
+    out: list[FragmentRow] = []
+    for rate in rates:
+        acc: dict[str, list[tuple[float, float]]] = {
+            "no_bridge": [],
+            "bridge": [],
+            "all_anchors": [],
+        }
+        tracks: list[int] = []
+        bridged: list[int] = []
+        supp: list[int] = []
+        for seed in seeds:
+            scene = make_scene(seed=seed)
+            video = degrade_tracks(scene.video, fragment_rate=rate, seed=seed)
+            pred = _containment_of(scene.actor)
+
+            for arm in ("no_bridge", "bridge", "all_anchors"):
+                graph = build_graph(video, bridge=(arm == "bridge"))
+                db = connect()
+                db.insert_many(graph.objects)
+                if arm == "bridge":
+                    tracks.append(graph.n_tracks)
+                    bridged.append(len(graph.bridge_report.bridges))
+                    supp.append(graph.bridge_report.suppressed)
+
+                # Fragments of the marker, as ids. A user holds one of them.
+                frags = sorted(
+                    o
+                    for o in graph.track_ids
+                    if o.split(":")[2].split("#")[0] == scene.marker
+                )
+                if not frags:
+                    acc[arm].append((0.0, 0.0))
+                    continue
+                if arm == "all_anchors":
+                    anchors = frags
+                elif arm == "bridge":
+                    anchors = track_closure(db, frags[0])
+                else:
+                    anchors = [frags[0]]
+
+                fs = select_frames(
+                    db,
+                    anchors,
+                    budget,
+                    relation_chain=["spans", "overlaps"],
+                    where=pred,
+                    max_hops=2,
+                )
+                acc[arm].append((scene.recall(fs.frames), scene.precision(fs.frames)))
+
+        n = len(seeds)
+        for arm, vals in acc.items():
+            out.append(
+                FragmentRow(
+                    rate=rate,
+                    arm=arm,
+                    recall=sum(r for r, _ in vals) / n,
+                    precision=sum(p for _, p in vals) / n,
+                    n_tracks=sum(tracks) / n if tracks else 0.0,
+                    bridges=sum(bridged) / n if bridged else 0.0,
+                    suppressed=sum(supp) / n if supp else 0.0,
+                    n_seeds=n,
+                )
+            )
+    return out
+
+
+def to_markdown_fragments(rows: list[FragmentRow]) -> str:
+    rates = sorted({r.rate for r in rows})
+    idx = {(r.rate, r.arm): r for r in rows}
+    lines = [
+        "| frag rate | no_bridge | bridge | all_anchors | tracks | bridges | suppressed |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for rate in rates:
+        b = idx[(rate, "bridge")]
+        cells = " | ".join(
+            f"{idx[(rate, a)].recall:.2f} / {idx[(rate, a)].precision:.2f}"
+            for a in ("no_bridge", "bridge", "all_anchors")
+        )
+        lines.append(
+            f"| {rate:.3f} | {cells} | {b.n_tracks:.0f} | {b.bridges:.0f} | {b.suppressed:.0f} |"
+        )
+    lines.append("")
+    n = rows[0].n_seeds if rows else 0
+    lines.append(
+        f"*recall / precision at budget 8, {n} held-out scenes. ``all_anchors`` "
+        "is an oracle for anchoring only, not identity -- the identity ceiling is "
+        "the zero-fragmentation row.*"
+    )
+    return "\n".join(lines)
+
+
+@dataclass
+class FamilyRow:
+    """One query type: graph arm against its bespoke scanner."""
+
+    query: str
+    graph_recall: float
+    graph_precision: float
+    heuristic_recall: float
+    heuristic_precision: float
+    bespoke_lines: int
+    graph_frames: float
+    heuristic_frames: float
+
+
+def run_family_bench(
+    *, seeds: tuple[int, ...] = tuple(range(100, 108)), budget: int = 8
+) -> list[FamilyRow]:
+    """Does one engine answer a family of query types as well as bespoke code?
+
+    Round 1 measured a 1.5x margin over a fifteen-line heuristic on one query,
+    which is too thin to be an invention. The claim here is different and
+    weaker: **the same engine answers every query type with a declarative spec
+    and no per-query code**, at accuracy parity with a scanner written for each.
+    Parity plus zero code is the claim; a per-query accuracy win is not.
+
+    Both arms fill the budget the same way, because an arm returning three frames
+    where the other returns eight gets a precision score that is not comparable.
+    """
+    from ..video.family import QUERY_TYPES, make_family_scene
+    from ..video.queries import SPECS, compile_spec, roles_for
+    from .heuristics import HEURISTICS, bespoke_lines
+
+    lines = bespoke_lines()
+    rows: list[FamilyRow] = []
+    n = len(seeds)
+    for query in QUERY_TYPES:
+        spec = SPECS[query]
+        gr = gp = hr = hp = 0.0
+        gn = hn = 0
+        for seed in seeds:
+            scene = make_family_scene(seed=seed)
+            graph = build_graph(scene.video)
+            db = connect()
+            db.insert_many(graph.objects)
+            roles = roles_for(scene)
+            where, where_path, frames_from = compile_spec(spec, roles)
+            fs = select_frames(
+                db,
+                f"track:{scene.video.video_id}:{roles[spec.anchor]}",
+                budget,
+                relation_chain=list(spec.relation_chain),
+                max_hops=spec.max_hops,
+                where=where,
+                where_path=where_path,
+                frames_from=frames_from,
+            )
+            gr += scene.recall(query, fs.frames)
+            gp += scene.precision(query, fs.frames)
+            gn += len(fs.frames)
+
+            hf = HEURISTICS[query](scene, budget)
+            hr += scene.recall(query, hf)
+            hp += scene.precision(query, hf)
+            hn += len(hf)
+
+        rows.append(
+            FamilyRow(
+                query=query,
+                graph_recall=gr / n,
+                graph_precision=gp / n,
+                heuristic_recall=hr / n,
+                heuristic_precision=hp / n,
+                bespoke_lines=lines[query],
+                graph_frames=gn / n,
+                heuristic_frames=hn / n,
+            )
+        )
+    return rows
+
+
+def to_markdown_family(rows: list[FamilyRow]) -> str:
+    lines = [
+        "| query | graph rec/prec | bespoke rec/prec | frames g/h | bespoke LOC |",
+        "|---|---|---|---|---|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r.query} | {r.graph_recall:.2f} / {r.graph_precision:.2f} "
+            f"| {r.heuristic_recall:.2f} / {r.heuristic_precision:.2f} "
+            f"| {r.graph_frames:.1f}/{r.heuristic_frames:.1f} | {r.bespoke_lines} |"
+        )
+    g = sum(r.graph_recall for r in rows) / len(rows)
+    h = sum(r.heuristic_recall for r in rows) / len(rows)
+    total = sum(r.bespoke_lines for r in rows)
+    lines += [
+        "",
+        f"Mean recall: graph {g:.2f}, bespoke {h:.2f}. "
+        f"Bespoke total {total} lines across {len(rows)} query types; "
+        f"the graph side adds none -- each query is a spec.",
+    ]
     return "\n".join(lines)

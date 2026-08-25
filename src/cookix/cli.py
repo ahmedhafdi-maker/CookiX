@@ -142,6 +142,14 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         ))
         return 0
 
+    if args.frames_family:
+        from .eval.framebench import run_family_bench, to_markdown_family
+        print(to_markdown_family(run_family_bench()))
+        return 0
+    if args.frames_fragment:
+        from .eval.framebench import run_fragment_sweep, to_markdown_fragments
+        print(to_markdown_fragments(run_fragment_sweep()))
+        return 0
     if args.frames:
         from .eval.framebench import run_framebench, to_markdown
         print(to_markdown(run_framebench(seeds=tuple(range(args.frame_seeds)))))
@@ -250,6 +258,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="run the learned-sheaf residual ablation instead of retrieval")
     ev.add_argument("--perf", action="store_true",
                     help="time the query engine per ablation mode instead of scoring")
+    ev.add_argument("--frames-family", action="store_true",
+                    help="six query types: one declarative spec each against a "
+                         "bespoke scanner written for each")
+    ev.add_argument("--frames-fragment", action="store_true",
+                    help="frame selection under a fragmenting tracker, with and "
+                         "without geometric bridging")
     ev.add_argument("--frames", action="store_true",
                     help="frame-selection sweep: typed traversal vs sampling vs "
                          "graph-free heuristics, over frame budgets")

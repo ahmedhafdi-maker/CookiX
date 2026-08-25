@@ -141,3 +141,113 @@ beat uniform sampling; that number was measuring alphabetical tie-breaking.
 - **Prior art unchecked.** Keyframe selection, video scene graphs and agentic
   frame selection for VLMs are all adjacent. No novelty claim should be made
   before that literature is read.
+
+---
+
+# Round 2: the two blockers
+
+Round 1 left two findings that stopped this being an invention: collapse at 0.5%
+track fragmentation, and a margin a fifteen-line heuristic came within 1.5× of.
+
+## Blocker 1 — fragmentation: largely cleared
+
+`same_track` can be emitted without a re-identification model. If one fragment's
+last box and the next fragment's first box are a few frames apart and overlap,
+that is a rectangle and a clock. **Ambiguous matches are dropped, never guessed**
+— choosing between two candidates would be re-identification by another name, and
+the suppression count is reported rather than hidden.
+
+The first attempt emitted `same_track` edges and left the fragments as separate
+nodes. **That was measured and it is not enough**, and the reason corrected my
+diagnosis of the original collapse. Anchoring was never the main problem: a
+fragmented track fragments every *interval* derived from it, one containment
+becomes several short ones, `min_duration` discards the pieces, and the
+concurrency structure the query walks is gone before any anchor is chosen. So the
+repair has to happen upstream of the state machine — union-find over the bridges,
+relabel every detection to its class representative, then derive intervals from
+whole tracks.
+
+| frag rate | no_bridge | bridge | all_anchors | tracks | bridges | suppressed |
+|---|---|---|---|---|---|---|
+| 0.000 | 0.94 / 0.56 | 0.94 / 0.56 | 0.94 / 0.56 | 13 | 0 | 0 |
+| 0.002 | 0.41 / 0.31 | **0.81 / 0.50** | 0.62 / 0.39 | 13 | 6 | 0 |
+| 0.005 | 0.16 / 0.30 | **0.66 / 0.64** | 0.41 / 0.38 | 14 | 19 | 1 |
+| 0.010 | 0.19 / 0.41 | **0.47 / 0.56** | 0.22 / 0.41 | 17 | 37 | 2 |
+| 0.020 | 0.03 / 0.12 | **0.28 / 0.43** | 0.09 / 0.12 | 29 | 68 | 12 |
+| 0.050 | 0.00 / 0.00 | **0.16 / 0.42** | 0.03 / 0.12 | 72 | 138 | 50 |
+| 0.100 | 0.00 / 0.00 | 0.00 / 0.00 | 0.06 / 0.21 | 227 | 203 | 197 |
+
+*recall / precision at budget 8, eight held-out scenes.*
+
+`all_anchors` anchors on every fragment but leaves identity unrepaired. It is an
+oracle for **anchoring only** — calling it "the oracle" would overstate it badly.
+The identity ceiling is the 0.000 row, and bridging beats `all_anchors` precisely
+because it repairs identity before intervals exist.
+
+**The collapse threshold moved by roughly an order of magnitude**: 0.5%
+fragmentation went from 0.16 recall to 0.66, and precision at that rate (0.64) is
+*higher* than on clean tracks (0.56), because suppressing ambiguous bridges also
+discards some decoys. It still dies at 10%. Not cleared — improved from "fails on
+any real tracker" to "degrades gracefully over a plausible range".
+
+## Blocker 2 — generality: parity, not advantage
+
+Six query types over one scene, each with decoys satisfying subsets:
+`conjunction`, `ordering` (comparing two times), `absence` (a negative),
+`nesting` (transitivity), `duration`, `counting`.
+
+The specs had to be genuine data or the comparison would be rigged — a
+`QuerySpec` carrying a hand-written predicate is code in a data costume. So a
+spec is a target pattern plus constraints from a shared vocabulary
+(`Concurrent`, `StartsBefore`, `Absent`, `MinDuration`, `CountAtLeast`), and one
+generic evaluator compiles any spec. Against that, one bespoke scanner per query
+in `eval/heuristics.py`, written properly.
+
+| query | graph rec/prec | bespoke rec/prec | bespoke LOC |
+|---|---|---|---|
+| conjunction | **0.98 / 0.83** | 0.83 / 0.67 | 8 |
+| ordering | **1.00 / 0.88** | 1.00 / 0.84 | 11 |
+| absence | 1.00 / 1.00 | 1.00 / 1.00 | 7 |
+| nesting | 1.00 / 0.86 | 1.00 / 0.86 | 8 |
+| duration | 1.00 / 0.88 | 1.00 / 0.88 | 2 |
+| counting | **0.79 / 0.50** | 0.74 / 0.44 | 13 |
+
+Mean recall 0.96 against 0.93, at equal frame counts. Three exact ties, two
+marginal wins, one clear win.
+
+**Read this as parity, not victory.** One engine answers all six with no
+per-query code, at the same accuracy as scanners written for each. But the code
+it replaces is 49 lines total, and "saves you 49 lines" is not an invention. The
+untested lever is *unbound* queries — "inside anything that something is
+touching" — which cost a scanner nested loops over track pairs and cost the graph
+nothing. Roles are given by name on both sides here, which favours the
+heuristics, and that was left in deliberately.
+
+## Three instrument failures found this round
+
+Each produced a confident, plausible, wrong number:
+
+1. **Heuristic arms returned fewer frames than the budget.** `duration` returned
+   three frames at budget 8 and scored precision 1.00 on the smaller set. Round 1
+   has a test for exactly this error; the new arms were not covered by it.
+2. **`Absent` was passed a track id where an object id was required.** `meta_of`
+   returned `{}`, so the constraint was always true and `absence` had silently
+   become "any containment".
+3. **The target pattern never pinned the container**, so *actor inside room* also
+   matched — doubling the candidate set with intervals nobody asked about, and
+   understating every one of the six graph numbers.
+
+Constraints also had to move from returning booleans to returning *regions*:
+testing a constraint against a whole interval and rejecting on failure throws
+away resolution, and the selector was spending budget on the part of a state
+where the query was false.
+
+## Where this leaves it
+
+- Blocker 1: largely cleared, mechanism understood, degrades gracefully to ~5%.
+- Blocker 2: **not cleared.** Parity with bespoke code, on a code saving too
+  small to matter. The generality claim survives only in its weak form.
+- Blockers 3 (real data), 4 (downstream model) and 5 (prior art) untouched.
+
+The honest position is unchanged in kind: a working prototype with a real
+measured result, no evidence that is not self-generated, and no economic claim.

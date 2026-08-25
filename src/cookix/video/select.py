@@ -13,7 +13,7 @@ not a selection, it is a decoration.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,6 +73,46 @@ def _frames_of(obj_meta: dict) -> list[int]:
     return []
 
 
+@dataclass(frozen=True)
+class PathContext:
+    """What a path predicate gets to look at.
+
+    ``where`` sees only the candidate node's own ``meta``, which is enough to ask
+    "is this a containment of the actor" and not enough to ask anything
+    relational: whether an *intermediate* node involved a particular object,
+    whether one interaction began before another, whether some third object was
+    absent. Those are the queries the whole design is supposed to be for, so the
+    predicate needs the path and a way to resolve the ids on it.
+    """
+
+    oid: str
+    meta: dict[str, Any]
+    path: tuple[ReasoningStep, ...]
+    _db: Database
+
+    def meta_of(self, oid: str) -> dict[str, Any]:
+        """``meta`` of any object on the path. Empty dict if it is gone."""
+        obj = self._db.get(oid)
+        return obj.meta if obj is not None else {}
+
+    def hops(self) -> tuple[dict[str, Any], ...]:
+        """``meta`` of every node the path passed through, in order."""
+        return tuple(self.meta_of(step.target) for step in self.path)
+
+    def linked(self, relation: str | None = None) -> tuple[dict[str, Any], ...]:
+        """``meta`` of the candidate's own neighbours, optionally by relation.
+
+        Relational constraints -- "was something else concurrent with this",
+        "did that begin first" -- are questions about the candidate's
+        neighbourhood, so a predicate that can only see the candidate answers
+        none of them.
+        """
+        obj = self._db.get(self.oid)
+        if obj is None:
+            return ()
+        return tuple(self.meta_of(t) for t in obj.neighbors(relation))
+
+
 def event_kinds(*kinds: str) -> Callable[[dict[str, Any]], bool]:
     """Predicate keeping only event nodes of the named kinds.
 
@@ -91,15 +131,42 @@ def event_kinds(*kinds: str) -> Callable[[dict[str, Any]], bool]:
     return pred
 
 
+def track_closure(db: Database, anchor: str, *, limit: int = 512) -> list[str]:
+    """All track nodes reachable from ``anchor`` through ``same_track`` edges.
+
+    A fragmenting tracker turns one object into several nodes. Bridging emits
+    ``same_track`` between them, but ``relation_chain`` is positional -- one
+    relation per hop -- so a variable-length run of ``same_track`` hops cannot be
+    written as a chain. Resolving the anchor to its whole fragment set up front
+    sidesteps that entirely, and costs one BFS over a handful of edges.
+    """
+    seen = [anchor]
+    frontier = [anchor]
+    while frontier and len(seen) < limit:
+        nxt: list[str] = []
+        for oid in frontier:
+            obj = db.get(oid)
+            if obj is None:
+                continue
+            for target in obj.neighbors("same_track"):
+                if target not in seen:
+                    seen.append(target)
+                    nxt.append(target)
+        frontier = nxt
+    return seen
+
+
 def select_frames(
     db: Database,
-    anchor: str,
+    anchor: str | Sequence[str],
     budget: int,
     *,
     relation_chain: list[str] | None = None,
     max_hops: int = DEFAULT_MAX_HOPS,
     mode: str = "graph",
     where: Callable[[dict[str, Any]], bool] | None = None,
+    where_path: Callable[[PathContext], bool] | None = None,
+    frames_from: Callable[[PathContext], list[int]] | None = None,
     include_anchor: bool = False,
 ) -> FrameSet:
     """Select at most ``budget`` frames by traversing outward from ``anchor``.
@@ -108,9 +175,21 @@ def select_frames(
     order spends it on the structurally nearest evidence first.
 
     Args:
+        anchor: one object id, or several. Several are traversed independently
+            and their results merged by geodesic cost, which is how a query
+            survives a track that the tracker broke into fragments.
         where: keep only nodes whose ``meta`` satisfies this predicate. Nodes
             that fail it are still traversed *through* -- the filter selects
             frames, it does not prune the graph.
+        where_path: keep only nodes whose *path* satisfies this predicate, which
+            is what relational and temporal constraints need. Applied after
+            ``where``, so cheap attribute tests run first.
+        frames_from: choose which frames of a surviving node to spend budget on.
+            Defaults to the node's own salient frames. A constraint that holds
+            over only part of an interval can say so here -- without it the
+            selector spends budget on the part of a state where the query is
+            false, which measured as a large accuracy loss against a
+            frame-resolution heuristic.
         include_anchor: spend budget on the anchor's own endpoint frames. Off by
             default: a track spanning the whole video contributes frames 0 and
             n-1, which answer nothing and at small budgets crowd out everything
@@ -124,33 +203,62 @@ def select_frames(
     # three of a four-frame budget inside a single interaction while other
     # windows went unvisited, which is precisely how a graph-free heuristic that
     # spreads by construction out-recalled the traversal.
-    ranked: list[tuple[str, list[int], tuple[ReasoningStep, ...]]] = []
+    anchors = [anchor] if isinstance(anchor, str) else list(anchor)
+    if not anchors:
+        raise ValueError("at least one anchor is required")
 
-    anchor_obj = db.get(anchor)
-    if anchor_obj is None:
-        raise KeyError(f"anchor not in database: {anchor}")
-    if include_anchor and (where is None or where(anchor_obj.meta)):
-        ranked.append((anchor, _frames_of(anchor_obj.meta), ()))
+    # (cost, oid, frames, path). Costs are comparable across anchors: they are
+    # geodesic distances in the same graph under the same weights.
+    scored: dict[str, tuple[float, list[int], tuple[ReasoningStep, ...]]] = {}
 
-    # A filter rejects most of what it sees, so ask for enough candidates that
-    # the budget can still be filled from the survivors.
-    k = max(budget * 2, 16) if where is None else max(budget * 32, 256)
-    results = db.query(
-        anchor=anchor,
-        relation_chain=relation_chain,
-        k=k,
-        mode=mode,
-        max_hops=max_hops,
-    )
-    for res in results:
-        obj = db.get(res.object_id)
-        if obj is None:
-            continue
-        if where is not None and not where(obj.meta):
-            continue
-        frames = _frames_of(obj.meta)
-        if frames:
-            ranked.append((res.object_id, frames, tuple(res.path)))
+    for a in anchors:
+        anchor_obj = db.get(a)
+        if anchor_obj is None:
+            raise KeyError(f"anchor not in database: {a}")
+        if include_anchor and (where is None or where(anchor_obj.meta)):
+            frames = _frames_of(anchor_obj.meta)
+            if frames:
+                scored.setdefault(a, (0.0, frames, ()))
+
+        # A filter rejects most of what it sees, so ask for enough candidates
+        # that the budget can still be filled from the survivors.
+        # A predicate that rejects most of what it sees needs a wide candidate
+        # pool, or the budget silently goes unfilled and the arm looks weak for
+        # the wrong reason.
+        if where is None and where_path is None:
+            k = max(budget * 2, 16)
+        elif where_path is None:
+            k = max(budget * 32, 256)
+        else:
+            k = max(budget * 128, 1024)
+        for res in db.query(
+            anchor=a,
+            relation_chain=relation_chain,
+            k=k,
+            mode=mode,
+            max_hops=max_hops,
+        ):
+            obj = db.get(res.object_id)
+            if obj is None:
+                continue
+            if where is not None and not where(obj.meta):
+                continue
+            if where_path is not None and not where_path(
+                PathContext(res.object_id, obj.meta, tuple(res.path), db)
+            ):
+                continue
+            ctx = PathContext(res.object_id, obj.meta, tuple(res.path), db)
+            frames = frames_from(ctx) if frames_from is not None else _frames_of(obj.meta)
+            if not frames:
+                continue
+            prior = scored.get(res.object_id)
+            if prior is None or res.score < prior[0]:
+                scored[res.object_id] = (res.score, frames, tuple(res.path))
+
+    ranked = [
+        (oid, frames, path)
+        for oid, (_, frames, path) in sorted(scored.items(), key=lambda kv: (kv[1][0], kv[0]))
+    ]
 
     picked: list[int] = []
     provenance: dict[int, tuple[str, tuple[ReasoningStep, ...]]] = {}
@@ -174,7 +282,7 @@ def select_frames(
         frames=tuple(picked),
         budget=budget,
         provenance=provenance,
-        anchor=anchor,
+        anchor=anchors[0] if len(anchors) == 1 else ",".join(anchors[:3]) + "...",
         exhausted=exhausted,
     )
 
